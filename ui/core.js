@@ -47,7 +47,27 @@ const label = l => html`<span class="label" style="background:${/^#[0-9a-f]{6}$/
 const stat = d => html`<span class="stat"><b>+${d.adds}</b> <s>−${d.dels}</s></span>`;
 const empty = (ic, title, text, extra) => html`<div class="empty">${icon(ic)}<h3>${title}</h3><div>${text}</div>${extra ? html`<div class="row">${extra}</div>` : ""}</div>`;
 const note = (ic, cls, c) => html`<div class="note ${cls}">${icon(ic)}<div class="grow">${c}</div></div>`;
-const menu = (summary, items, cls = "", btn = "btn") => html`<details class="menu ${cls}"><summary class="${btn}">${summary}</summary><div class="pop">${items}</div></details>`;
+const menu = (summary, items, cls = "", btn = "btn") => html`<details class="menu ${cls}"><summary class="${btn}">${summary}</summary><div class="pop" popover="manual">${items}</div></details>`;
+/* Menus open in the browser's top layer, so no box, header or list around them can cut them off. */
+function placeMenu(m) {
+  const pop = m.querySelector(":scope>.pop"), b = m.firstElementChild.getBoundingClientRect(), gap = 6, edge = 8;
+  pop.style.maxHeight = "";
+  const w = pop.offsetWidth, h = pop.offsetHeight, below = innerHeight - b.bottom - gap - edge, above = b.top - gap - edge;
+  const up = h > below && above > below, tall = Math.min(h, Math.max(up ? above : below, 80));
+  pop.style.maxHeight = tall + "px";
+  pop.style.left = Math.max(edge, Math.min(m.classList.contains("r") ? b.right - w : b.left, innerWidth - w - edge)) + "px";
+  pop.style.top = (up ? b.top - gap - tall : b.bottom + gap) + "px";
+}
+const placeMenus = () => $$(".pop:popover-open").forEach(p => placeMenu(p.parentElement));
+addEventListener("toggle", e => {
+  const m = e.target, pop = m.matches?.("details.menu") && m.querySelector(":scope>.pop");
+  if (!pop) return;
+  if (!m.open) { if (pop.matches(":popover-open")) pop.hidePopover(); return; }
+  if (!pop.matches(":popover-open")) pop.showPopover();
+  placeMenu(m);
+}, true);
+addEventListener("scroll", e => { if (!e.target.closest?.(".pop")) placeMenus(); }, true);
+addEventListener("resize", placeMenus);
 const mi = (ic, text, act, data = "") => html`<button class="mi" type="button" data-act="${act}" ${data}>${icon(ic)}${text}</button>`;
 const copyBtn = t => html`<button class="x" type="button" data-act="copy" data-text="${t}" data-tip="Copy" aria-label="Copy">${icon("copy")}</button>`;
 /* turn #12 and commit ids in plain text into links */
