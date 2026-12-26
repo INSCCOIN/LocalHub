@@ -122,6 +122,13 @@ SectionEnd
 ; Only ever removes files the installer or the app's updater put there. Repositories, issues and
 ; settings stay.
 Section Uninstall
+  ; Removes the right-click menu and saved sign-ins. Answers 2 if LocalHub is open.
+  ExecWait '"$INSTDIR\LocalHub.exe" --uninstall' $0
+  ${If} $0 == 2
+    MessageBox MB_ICONEXCLAMATION "LocalHub is still running. Close it, then uninstall again." /SD IDOK
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
   ClearErrors
   Delete "$INSTDIR\LocalHub.exe"
   ${If} ${Errors}

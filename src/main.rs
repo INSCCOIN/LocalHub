@@ -1,11 +1,19 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! LocalHub: a local GitHub-style desktop app for git repositories.
+mod actions;
 mod api;
+mod backup;
+mod bulk;
 mod db;
 mod git;
+mod github;
 mod http;
+mod jobs;
 mod md;
+mod net;
+mod remote;
 mod server;
+mod shell;
 mod social;
 mod stats;
 mod update;
@@ -13,7 +21,7 @@ mod update;
 mod window;
 
 use http::*;
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::path::{Path, PathBuf};
 
 fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("LOCALHUB_DATA") {
@@ -28,7 +36,7 @@ fn main() {
     let serve = args.iter().position(|a| a == "--serve").map(|i| args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0u16));
     let native = cfg!(windows) && serve.is_none();
     let app = match api::App::new(data_dir(), native) {
-        Ok(a) => Arc::new(a),
+        Ok(a) => a.shared(),
         Err(e) => {
             alert(&format!("LocalHub couldn't open its data folder ({}):\n\n{}", data_dir().display(), e.msg));
             std::process::exit(1);
@@ -37,19 +45,58 @@ fn main() {
     // The installer passes on the folder chosen there.
     if let Some(i) = args.iter().position(|a| a == "--set-repos-dir") {
         std::process::exit(match args.get(i + 1).map(|d| app.set_repos_dir(d)) {
-            Some(Ok(())) => 0,
+            Some(Ok(())) => {
+                #[cfg(windows)]
+                shell::at_start(&app);
+                0
+            }
             _ => 1,
         });
     }
-    remember_repos_dir(&app.db.setting("repos_dir"));
-    update::start(app.clone());
+    // A folder to show: `--open C:\code\app`, or just the folder.
+    let folder = args.iter().position(|a| a == "--open").and_then(|i| args.get(i + 1)).or(args.get(1).filter(|a| !a.starts_with("--"))).cloned();
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--uninstall") {
+        // Takes back what lives outside the program's folder: the menu and saved sign-ins.
+        if shell::claim(&app).is_none() {
+            std::process::exit(2);
+        }
+        let _ = shell::enable(false);
+        net::remove_all(&app);
+        std::process::exit(0);
+    }
     #[cfg(windows)]
     if native {
-        if let Err(e) = window::run(app.clone()) {
+        // After an update, the version this one replaces may still be closing.
+        let tries = if std::env::var_os("LOCALHUB_RESTARTED").is_some() { 100 } else { 1 };
+        let mut one = None;
+        for i in 0..tries {
+            one = shell::claim(&app);
+            if one.is_some() || i + 1 == tries {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match one {
+            Some(x) => x.listen(app.clone()),
+            None => return shell::hand_over(&app, folder.as_deref()),
+        }
+        shell::at_start(&app);
+    }
+    remember_repos_dir(&app.db.setting("repos_dir"));
+    update::start(app.clone());
+    actions::start(app.clone());
+    backup::schedule(app.clone());
+    let page = folder.as_deref().map(shell::hash).unwrap_or_default();
+    #[cfg(windows)]
+    if native {
+        if let Err(e) = window::run(app.clone(), &page) {
             // No WebView2 on this PC: same app, in the default browser.
             alert(&format!("Microsoft's WebView2 component isn't available, so LocalHub will open in your browser instead.\n\nClose this message to continue. When you're done, choose Quit LocalHub in Settings.\n\n({e})"));
-            let r = server::run(app, 0, |u| {
-                let _ = shell_open(u);
+            let r = server::run(app.clone(), 0, |u| {
+                let _ = shell_open(&format!("{u}{page}"));
+                let u = u.to_string();
+                *app.on_open.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |p| drop(shell_open(&format!("{u}{p}")))));
             });
             if let Err(e) = r {
                 alert(&e.msg);
@@ -60,7 +107,7 @@ fn main() {
     if let Err(e) = server::run(app, serve.unwrap_or(7878), |u| {
         // A windowed program has no console to print the address to.
         if cfg!(windows) && !args.iter().any(|a| a == "--no-open") {
-            let _ = shell_open(u);
+            let _ = shell_open(&format!("{u}{page}"));
         }
     }) {
         alert(&e.msg);
@@ -82,20 +129,20 @@ pub fn alert(m: &str) {
 pub fn remember_repos_dir(_dir: &str) {
     #[cfg(windows)]
     {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn RegSetKeyValueW(key: isize, sub: *const u16, name: *const u16, kind: u32, data: *const u16, len: u32) -> i32;
-        }
-        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let (sub, name, data) = (w("Software\\LocalHub"), w("ReposDir"), w(_dir));
-        // HKEY_CURRENT_USER, REG_SZ
-        unsafe { RegSetKeyValueW(0x8000_0001u32 as i32 as isize, sub.as_ptr(), name.as_ptr(), 1, data.as_ptr(), data.len() as u32 * 2) };
+        shell::set("Software\\LocalHub", "ReposDir", _dir);
     }
 }
 
 pub fn pick_folder() -> Option<String> {
     #[cfg(windows)]
     return rfd::FileDialog::new().set_title("Choose a folder").pick_folder().map(|p| p.to_string_lossy().into_owned());
+    #[cfg(not(windows))]
+    None
+}
+
+pub fn pick_backup() -> Option<String> {
+    #[cfg(windows)]
+    return rfd::FileDialog::new().set_title("Choose a backup").add_filter("LocalHub backup", &["zip"]).pick_file().map(|p| p.to_string_lossy().into_owned());
     #[cfg(not(windows))]
     None
 }

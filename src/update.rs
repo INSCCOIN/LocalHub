@@ -85,13 +85,11 @@ pub fn check() {
 }
 
 fn get(url: &str, limit: u64, secs: u64) -> R<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(BASE.starts_with("https://"))
-        .timeout_global(Some(Duration::from_secs(secs)))
-        .user_agent("LocalHub")
-        .build()
-        .into();
-    Ok(agent.get(url).call()?.body_mut().with_config().limit(limit).read_to_vec()?)
+    let mut r = crate::net::agent(secs, BASE.starts_with("https://")).get(url).call()?;
+    if !r.status().is_success() {
+        return fail(502, format!("GitHub answered {}", r.status().as_u16()));
+    }
+    Ok(r.body_mut().with_config().limit(limit).read_to_vec()?)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -156,6 +154,8 @@ pub fn restart() -> R<()> {
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("LOCALHUB_RESTARTED", "1").spawn()?;
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(300));
+        crate::actions::stop();
+        crate::jobs::stop_all();
         std::process::exit(0);
     });
     Ok(())

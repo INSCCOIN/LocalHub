@@ -19,13 +19,21 @@ fn theme(t: &str) -> Option<Theme> {
     }
 }
 
-pub fn run(app: Arc<App>) -> Result<(), Box<dyn std::error::Error>> {
+enum Msg {
+    Theme(String),
+    Open(String),
+}
+
+pub fn run(app: Arc<App>, page: &str) -> Result<(), Box<dyn std::error::Error>> {
     wry::webview_version()?;
-    let event_loop = EventLoopBuilder::<String>::with_user_event().build();
-    let proxy = Mutex::new(event_loop.create_proxy());
+    let event_loop = EventLoopBuilder::<Msg>::with_user_event().build();
+    let (proxy, opener) = (Mutex::new(event_loop.create_proxy()), Mutex::new(event_loop.create_proxy()));
     let now = app.db.setting("theme");
     *app.on_theme.lock().unwrap() = Some(Box::new(move |t| {
-        let _ = proxy.lock().unwrap().send_event(t.to_string());
+        let _ = proxy.lock().unwrap().send_event(Msg::Theme(t.to_string()));
+    }));
+    *app.on_open.lock().unwrap() = Some(Box::new(move |p| {
+        let _ = opener.lock().unwrap().send_event(Msg::Open(p));
     }));
     let icon = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64)?;
     let window = WindowBuilder::new()
@@ -37,7 +45,7 @@ pub fn run(app: Arc<App>) -> Result<(), Box<dyn std::error::Error>> {
         .build(&event_loop)?;
     let mut ctx = WebContext::new(Some(app.data.join("webview")));
     let local = |u: &str| u.starts_with("http://localhub.localhost/") || u.starts_with("localhub://") || u.starts_with("about:");
-    let _view = WebViewBuilder::new_with_web_context(&mut ctx)
+    let view = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_asynchronous_custom_protocol("localhub".into(), move |_, rq, done| {
             let app = app.clone();
             std::thread::spawn(move || {
@@ -65,14 +73,23 @@ pub fn run(app: Arc<App>) -> Result<(), Box<dyn std::error::Error>> {
         .with_hotkeys_zoom(true)
         .with_back_forward_navigation_gestures(true)
         .with_devtools(false)
-        .with_url("localhub://localhost/")
+        .with_url(format!("localhub://localhost/{page}"))
         .build(&window)?;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        let _keep = &_view;
         match event {
-            Event::UserEvent(t) => window.set_theme(theme(&t)),
+            Event::UserEvent(Msg::Theme(t)) => window.set_theme(theme(&t)),
+            Event::UserEvent(Msg::Open(p)) => {
+                window.set_minimized(false);
+                window.set_focus();
+                if !p.is_empty() {
+                    let _ = view.evaluate_script(&format!("location.hash = {}", serde_json::Value::from(p)));
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                window.set_visible(false);
+                crate::actions::stop();
+                crate::jobs::stop_all();
                 crate::update::on_exit();
                 *flow = ControlFlow::Exit;
             }

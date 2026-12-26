@@ -1,5 +1,6 @@
 //! Issues, pull requests, labels, milestones, releases, wiki and project boards.
 use crate::{
+    actions,
     api::{enc, make_tag, now, App, Rep},
     git,
     http::*,
@@ -149,6 +150,7 @@ pub fn route(app: &App, req: &Req, rep: &Rep, m: &str, p: &[&str]) -> R<Option<R
                 let i = db.insert("INSERT INTO releases(repo,tag,title,body,prerelease,created) VALUES(?1,?2,?3,?4,?5,?6)",
                     params![rep.id, tag, title, s(&b, "body"), b["prerelease"] == true, now()])?;
                 app.log(rep.id, "release", &format!("released {title}"), &rep.link("/releases"))?;
+                actions::released(app, rep, i, tag)?;
                 json!({"id": i})
             }
         }

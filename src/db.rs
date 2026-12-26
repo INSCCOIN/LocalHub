@@ -40,6 +40,15 @@ CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, col INTEGER NOT NULL RE
   pos INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', issue INTEGER REFERENCES issues(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
   kind TEXT NOT NULL, text TEXT NOT NULL, link TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY, repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, script TEXT NOT NULL, shell TEXT NOT NULL, place TEXT NOT NULL, on_commit INTEGER NOT NULL DEFAULT 0,
+  on_pull INTEGER NOT NULL DEFAULT 0, on_release INTEGER NOT NULL DEFAULT 0, branches TEXT NOT NULL DEFAULT '', artifacts TEXT NOT NULL DEFAULT '',
+  timeout INTEGER NOT NULL DEFAULT 30, enabled INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  action INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE, number INTEGER NOT NULL, oid TEXT NOT NULL, branch TEXT NOT NULL,
+  event TEXT NOT NULL, state TEXT NOT NULL, exit INTEGER, release INTEGER, created INTEGER NOT NULL, started INTEGER, finished INTEGER);
+CREATE TABLE IF NOT EXISTS action_tips(repo INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, branch TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY(repo, branch));
+CREATE INDEX IF NOT EXISTS i_runs ON runs(repo, state);
 CREATE INDEX IF NOT EXISTS i_issues ON issues(repo, kind, state);
 CREATE INDEX IF NOT EXISTS i_comments ON comments(issue);
 CREATE INDEX IF NOT EXISTS i_activity ON activity(created);
@@ -103,6 +112,14 @@ impl Db {
         let c = self.conn();
         c.execute(sql, p)?;
         Ok(c.last_insert_rowid())
+    }
+    /// All of it or none of it. `f` must use the connection it's given, not this struct.
+    pub fn transaction<T>(&self, f: impl FnOnce(&Connection) -> R<T>) -> R<T> {
+        let mut c = self.conn();
+        let t = c.transaction()?;
+        let v = f(&t)?;
+        t.commit()?;
+        Ok(v)
     }
     /// Hand out the next issue / pull request number for a repository.
     pub fn next_number(&self, repo: i64) -> R<i64> {

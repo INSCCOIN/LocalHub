@@ -42,7 +42,8 @@ function av(name, cls = "") {
   const h = [...(name || "?")].reduce((a, c) => (a * 31 + c.codePointAt(0)) >>> 0, 7), p = (name || "?").trim().split(/\s+/);
   return html`<span class="av ${cls}" style="background:${PAL[h % 8]}" aria-hidden="true">${((p[0]?.[0] || "?") + (p.length > 1 ? p.at(-1)[0] : "")).toUpperCase()}</span>`;
 }
-const label = l => html`<span class="label" style="background:${/^#[0-9a-f]{6}$/i.test(l.color) ? l.color : "#EEE"}">${l.name}</span>`;
+/* labels from GitHub can be dark, so the text color follows the background */
+const label = l => html`<span class="label" style="background:${/^#[0-9a-f]{6}$/i.test(l.color) ? l.color : "#EEE"}${/^#[0-9a-f]{6}$/i.test(l.color) && [1, 3, 5].reduce((a, i, k) => a + parseInt(l.color.slice(i, i + 2), 16) * [.299, .587, .114][k], 0) < 128 ? ";color:#fff" : ""}">${l.name}</span>`;
 const stat = d => html`<span class="stat"><b>+${d.adds}</b> <s>−${d.dels}</s></span>`;
 const empty = (ic, title, text, extra) => html`<div class="empty">${icon(ic)}<h3>${title}</h3><div>${text}</div>${extra ? html`<div class="row">${extra}</div>` : ""}</div>`;
 const note = (ic, cls, c) => html`<div class="note ${cls}">${icon(ic)}<div class="grow">${c}</div></div>`;
@@ -250,10 +251,11 @@ function paint() {
   $("#top").innerHTML = html`<div class="in"><a class="logo" href="#/"><img src="/icon.svg" alt="">LocalHub</a>
     <form data-submit="search">${icon("search")}<input id="q" name="q" type="search" placeholder="Search everything" aria-label="Search everything" autocomplete="off"><kbd>/</kbd></form>
     <nav class="right"><a href="#/repos">${icon("book-marked")}<span>Repositories</span></a><a href="#/issues">${icon("circle-dot")}<span>Issues</span></a><a href="#/pulls">${icon("git-pull-request")}<span>Pull requests</span></a></nav>
-    <span id="upd"></span>${menu(icon("plus"), html`<a href="#/new">${icon("plus")}New repository</a><a href="#/import">${icon("folder-git-2")}Add existing folders</a>`, "r", "ib")}
+    <span id="jobs"></span><span id="upd"></span>${menu(icon("plus"), html`<a href="#/new">${icon("plus")}New repository</a><a href="#/clone">${icon("cloud-download")}Clone</a><a href="#/github">${icon("download")}Import from GitHub</a><a href="#/import">${icon("folder-git-2")}Add existing folders</a>`, "r", "ib")}
     <button class="ib" data-act="theme" data-tip="${dark ? "Light" : "Dark"} theme" aria-label="Switch theme">${icon(dark ? "sun" : "moon")}</button>
     <a class="ib" style="padding:3px" href="#/settings" data-tip="Settings" aria-label="Settings">${av(BOOT.name || "You", "m")}</a></div>`;
   if (UPD.phase) pollUpdate();
+  pollJobs();
 }
 /* shows a button once an update has been downloaded */
 let UPD = {};
@@ -271,5 +273,5 @@ addEventListener("DOMContentLoaded", async () => {
   try { BOOT = await get("boot"); } catch (e) { $("#main").innerHTML = empty("triangle-alert", "LocalHub couldn't start", e.message); return; }
   paint(); await render();
   if (!BOOT.welcomed) welcome();
-  pollUpdate(); setInterval(pollUpdate, 60000);
+  pollUpdate(); setInterval(() => { pollUpdate(); pollJobs(); }, 60000);
 });

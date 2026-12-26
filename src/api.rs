@@ -1,5 +1,5 @@
 //! Request router, repositories, files, branches and settings.
-use crate::{db::Db, git, git::Change, http::*, md, social, stats, update};
+use crate::{actions, backup, bulk, db::Db, git, git::Change, github, http::*, jobs, md, net, remote, shell, social, stats, update};
 use base64::Engine;
 use git2::{Oid, Repository, Signature};
 use rusqlite::params;
@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,6 +20,10 @@ pub struct App {
     pub git_lock: Mutex<()>,
     /// Set by the window, to keep its title bar in step with the app's colors.
     pub on_theme: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Shows a page (like `#/repos`) when LocalHub is launched again; empty means come to the front.
+    pub on_open: Mutex<Option<Box<dyn Fn(String) + Send>>>,
+    this: OnceLock<Weak<App>>,
 }
 
 pub fn now() -> i64 {
@@ -67,6 +71,8 @@ fn asset(name: &str) -> Option<Resp> {
         "core.js" => "text/javascript; charset=utf-8",
         "code.js" => "text/javascript; charset=utf-8",
         "social.js" => "text/javascript; charset=utf-8",
+        "sync.js" => "text/javascript; charset=utf-8",
+        "actions.js" => "text/javascript; charset=utf-8",
         "home.js" => "text/javascript; charset=utf-8",
         "icons.js" => "text/javascript; charset=utf-8",
         "highlight.js" => "text/javascript; charset=utf-8",
@@ -79,8 +85,13 @@ impl App {
     pub fn new(data: PathBuf, native: bool) -> R<App> {
         std::fs::create_dir_all(data.join("files"))?;
         // The user explicitly adds each folder, so don't refuse ones on exFAT / external drives.
-        unsafe { git2::opts::set_verify_owner_validation(false)? };
-        let app = App { db: Db::open(&data.join("localhub.db"))?, data, native, cache: Default::default(), git_lock: Mutex::new(()), on_theme: Mutex::new(None) };
+        // A server that stops answering shouldn't hold things up forever.
+        unsafe {
+            git2::opts::set_verify_owner_validation(false)?;
+            git2::opts::set_server_connect_timeout_in_milliseconds(20_000)?;
+            git2::opts::set_server_timeout_in_milliseconds(120_000)?;
+        }
+        let app = App { db: Db::open(&data.join("localhub.db"))?, data, native, cache: Default::default(), git_lock: Mutex::new(()), on_theme: Mutex::new(None), on_open: Mutex::new(None), this: OnceLock::new() };
         if app.db.setting("name").is_empty() {
             if let Ok(c) = git2::Config::open_default().and_then(|mut c| c.snapshot()) {
                 for (k, g) in [("name", "user.name"), ("email", "user.email")] {
@@ -97,6 +108,19 @@ impl App {
             app.db.set_setting("repos_dir", &base.join("LocalHub").to_string_lossy())?;
         }
         Ok(app)
+    }
+
+    /// Background work needs its own hold on the app.
+    pub fn shared(self) -> Arc<App> {
+        let a = Arc::new(self);
+        let _ = a.this.set(Arc::downgrade(&a));
+        a
+    }
+    pub fn arc(&self) -> R<Arc<App>> {
+        match self.this.get().and_then(|w| w.upgrade()) {
+            Some(a) => Ok(a),
+            None => fail(500, "LocalHub is closing"),
+        }
     }
 
     pub fn set_repos_dir(&self, dir: &str) -> R<()> {
@@ -191,6 +215,7 @@ fn route(app: &App, req: &Req) -> R<Resp> {
                 v[*k] = app.db.setting(k).into();
             }
             v["build"] = update::build().into();
+            v["explorer"] = shell::enabled().into();
             v
         }
         ("PUT", ["settings"]) => {
@@ -219,6 +244,7 @@ fn route(app: &App, req: &Req) -> R<Resp> {
         ("POST", ["repos", "import"]) => import(app, &req.json()?)?,
         ("POST", ["repos", "scan"]) => scan(app, s(&req.json()?, "path"))?,
         ("POST", ["pick-folder"]) => json!({"path": crate::pick_folder()}),
+        ("POST", ["pick-backup"]) => json!({"path": crate::pick_backup()}),
         ("POST", ["save"]) => return save(app, s(&req.json()?, "url")),
         ("POST", ["external"]) => {
             let b = req.json()?;
@@ -229,8 +255,32 @@ fn route(app: &App, req: &Req) -> R<Resp> {
         ("POST", ["quit"]) if !app.native => {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(300));
+                actions::stop();
+                jobs::stop_all();
                 std::process::exit(0);
             });
+            json!({"ok": true})
+        }
+        ("GET", ["jobs"]) => jobs::list(),
+        ("GET", ["jobs", id]) => jobs::one(id)?,
+        ("POST", ["jobs", id, "cancel"]) => jobs::cancel(id)?,
+        ("POST", ["clone"]) => remote::clone_job(app, &req.json()?)?,
+        ("POST", ["bulk"]) => bulk::start(app, &req.json()?)?,
+        ("GET", ["accounts"]) => net::list(app),
+        ("POST", ["accounts"]) => net::add(app, &req.json()?)?,
+        ("DELETE", ["accounts"]) => net::remove(app, req.query("host"))?,
+        ("GET", ["github", "repos"]) => github::repos(app, req.query("user"))?,
+        ("POST", ["github", "import"]) => github::import(app, &req.json()?)?,
+        ("GET", ["backup"]) => backup::status(app)?,
+        ("PUT", ["backup"]) => backup::configure(app, &req.json()?)?,
+        ("POST", ["backup"]) => backup::start(app, false)?,
+        ("POST", ["backup", "inspect"]) => backup::inspect(app, s(&req.json()?, "path"))?,
+        ("POST", ["backup", "restore"]) => backup::restore(app, &req.json()?)?,
+        ("POST", ["open-path"]) => shell::open_path(app, s(&req.json()?, "path"))?,
+        ("PUT", ["explorer"]) => {
+            let on = req.json()?["on"] == true;
+            shell::enable(on)?;
+            app.db.set_setting("explorer_menu", if on { "1" } else { "0" })?;
             json!({"ok": true})
         }
         ("GET", ["update"]) => update::status(),
@@ -288,6 +338,12 @@ fn repo_route(app: &App, req: &Req, rep: Rep, m: &str, p: &[&str]) -> R<Resp> {
     }
     if let Some(r) = social::route(app, req, &rep, m, p)? {
         return Ok(r);
+    }
+    if let Some(r) = actions::route(app, req, &rep, m, p)? {
+        return Ok(r);
+    }
+    if let Some(v) = remote::route(app, req, &rep, m, p)? {
+        return Ok(Resp::json(v));
     }
     let repo = rep.open()?;
     let commit = || git::resolve(&repo, if q("ref").is_empty() { &rep.default } else { q("ref") });
@@ -591,6 +647,8 @@ fn list_repos(app: &App) -> R<Value> {
                 if let Some(tip) = git::branch_tip(&g, &rep.default) {
                     let c = g.find_commit(tip)?;
                     r["last_commit"] = c.time().seconds().into();
+                    let st = remote::info(&g, &rep.default);
+                    r["remote"] = (!st.is_null()).then(|| json!({"ahead": st["ahead"], "behind": st["behind"]})).into();
                     r["languages"] = app.cached(format!("lang:{}:{tip}", rep.id), || git::languages(&g, &c)).unwrap_or(json!([]));
                 }
             }
@@ -600,7 +658,7 @@ fn list_repos(app: &App) -> R<Value> {
     Ok(v.into())
 }
 
-fn valid_name(app: &App, n: &str, except: i64) -> R<()> {
+pub fn valid_name(app: &App, n: &str, except: i64) -> R<()> {
     if n.is_empty() || n.len() > 100 || !n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || n.chars().all(|c| c == '.') || n.ends_with('.') {
         return fail(400, "Repository names can use letters, numbers, dashes, dots and underscores");
     }
@@ -616,7 +674,7 @@ fn valid_name(app: &App, n: &str, except: i64) -> R<()> {
     Ok(())
 }
 
-fn new_folder(app: &App, name: &str) -> R<PathBuf> {
+pub fn new_folder(app: &App, name: &str) -> R<PathBuf> {
     let dir = Path::new(&app.db.setting("repos_dir")).join(name);
     if dir.exists() && std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_some()) {
         return fail(409, format!("The folder {} already has something in it. Import it instead, or pick another name.", dir.display()));
@@ -634,7 +692,7 @@ fn init(path: &Path, branch: &str) -> R<Repository> {
     Ok(r)
 }
 
-fn register(app: &App, name: &str, path: &str, desc: &str, repo: &Repository, linked: bool, fork_of: Option<&str>) -> R<Rep> {
+pub fn register(app: &App, name: &str, path: &str, desc: &str, repo: &Repository, linked: bool, fork_of: Option<&str>) -> R<Rep> {
     let def = git::guess_default(repo);
     let tip = git::branch_tip(repo, &def).map(|o| o.to_string()).unwrap_or_default();
     let t = now();
@@ -666,9 +724,7 @@ fn create_repo(app: &App, b: &Value) -> R<Value> {
     if let Some(t) = ignore_text(s(b, "gitignore")) {
         ch.push(Change::Put { path: ".gitignore".into(), data: t.into() });
     }
-    if let Some(t) = license_text(s(b, "license")) {
-        let year = (1970 + now() / 31_556_952).to_string();
-        let t = t.replace("<year>", &year).replace("<copyright holders>", &app.me()).replace("<owner>", &app.me());
+    if let Some(t) = license_filled(app, s(b, "license")) {
         ch.push(Change::Put { path: "LICENSE".into(), data: t.into() });
     }
     if !ch.is_empty() {
@@ -679,7 +735,13 @@ fn create_repo(app: &App, b: &Value) -> R<Value> {
     Ok(json!({"name": rep.name}))
 }
 
-fn license_text(k: &str) -> Option<&'static str> {
+/// With the year and the user's name filled in.
+pub fn license_filled(app: &App, k: &str) -> Option<String> {
+    let year = (1970 + now() / 31_556_952).to_string();
+    Some(license_text(k)?.replace("<year>", &year).replace("<copyright holders>", &app.me()).replace("<owner>", &app.me()))
+}
+
+pub fn license_text(k: &str) -> Option<&'static str> {
     Some(match k {
         "MIT" => include_str!("../assets/licenses/MIT.txt"),
         "Apache-2.0" => include_str!("../assets/licenses/Apache-2.0.txt"),
@@ -707,14 +769,23 @@ fn ignore_text(k: &str) -> Option<&'static str> {
 }
 
 /// Paths as Windows people expect to see them.
-fn tidy(p: &Path) -> String {
+pub fn tidy(p: &Path) -> String {
     let t = p.to_string_lossy().into_owned();
     let t = if cfg!(windows) { t.replace('/', "\\") } else { t };
     let u = t.trim_end_matches(['/', '\\']);
     if u.is_empty() || u.ends_with(':') { t } else { u.to_string() }
 }
 
-fn import(app: &App, b: &Value) -> R<Value> {
+/// The repository that lives in this folder, if it's been added.
+pub fn at_path(app: &App, root: &Path) -> R<Option<String>> {
+    let root = tidy(root);
+    Ok(app.db.rows("SELECT name, path FROM repos", &[])?.into_iter().find(|r| {
+        let p = s(r, "path");
+        p == root || (cfg!(windows) && p.to_lowercase() == root.to_lowercase())
+    }).map(|r| s(&r, "name").to_string()))
+}
+
+pub fn import(app: &App, b: &Value) -> R<Value> {
     let path = Path::new(s(b, "path").trim_matches('"'));
     if !path.is_absolute() || !path.is_dir() {
         return fail(400, "That folder doesn't exist. Please give its full path.");
@@ -725,12 +796,8 @@ fn import(app: &App, b: &Value) -> R<Value> {
         Err(_) => return fail_code(422, "not_repo", "This folder isn't a git repository yet"),
     };
     let root = tidy(repo.workdir().unwrap_or(repo.path()));
-    let same = app.db.rows("SELECT name, path FROM repos", &[])?.into_iter().find(|r| {
-        let p = s(r, "path");
-        p == root || (cfg!(windows) && p.to_lowercase() == root.to_lowercase())
-    });
-    if let Some(r) = same {
-        return fail(409, format!("That folder is already here as “{}”", s(&r, "name")));
+    if let Some(n) = at_path(app, Path::new(&root))? {
+        return fail(409, format!("That folder is already here as “{n}”"));
     }
     let mut name = s(b, "name").to_string();
     if name.is_empty() {
@@ -812,6 +879,8 @@ fn detail(app: &App, rep: Rep) -> R<Value> {
     v["empty"] = git::branch_names(&repo)?.is_empty().into();
     v["bare"] = repo.is_bare().into();
     v["head"] = git::head_branch(&repo).into();
+    v["remote"] = remote::info(&repo, &rep.default);
+    v["checks"] = actions::checks(app, rep.id)?;
     v["release"] = app.db.maybe("SELECT tag, title, created FROM releases WHERE repo=?1 ORDER BY created DESC, id DESC LIMIT 1", params![rep.id])?.into();
     v["releases"] = app.db.count("SELECT COUNT(*) FROM releases WHERE repo=?1", params![rep.id])?.into();
     v["forks"] = app.db.count("SELECT COUNT(*) FROM repos WHERE fork_of=?1", params![rep.name])?.into();
