@@ -93,6 +93,8 @@ Section
   File "/oname=LocalHub.exe" "${EXE}"
   Delete "$INSTDIR\LocalHub.old"
 
+  ; Before the program first runs: this is how it knows it was installed.
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
   StrCpy $1 $ReposDir 1 -1
   ${If} $1 == "\"
     StrCpy $ReposDir "$ReposDir\" ; a trailing backslash would escape the closing quote
@@ -103,7 +105,6 @@ Section
     SetErrorLevel 3
   ${EndIf}
 
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\LocalHub.lnk" "$INSTDIR\LocalHub.exe"
   WriteRegStr HKCU "Software\LocalHub" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST}" "DisplayName" "LocalHub"
