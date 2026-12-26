@@ -1,0 +1,38 @@
+[package]
+name = "localhub"
+version = "1.1.0"
+edition = "2021"
+description = "A local GitHub-style desktop app for your git repositories"
+license = "MIT"
+
+[dependencies]
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1"
+comrak = { version = "1", default-features = false, features = ["shortcodes"] }
+ammonia = "4"
+base64 = "0.22"
+getrandom = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+trash = "5"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+sha2 = "0.11.3"
+
+[target.'cfg(windows)'.dependencies]
+wry = "0.58"
+tao = "0.38"
+rfd = "0.18"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = true
+
+# One small change so the WebView2 loader is embedded in the .exe; see vendor/webview2-com-sys/src/loader.rs
+[patch.crates-io]
+webview2-com-sys = { path = "vendor/webview2-com-sys" }

@@ -1,0 +1,97 @@
+# Every push to main becomes the new "rolling" release, once it has been installed and started on a
+# real Windows machine. Installed copies of LocalHub pick it up by themselves.
+name: Rolling release
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      LOCALHUB_BUILD: ${{ github.run_number }}
+      LOCALHUB_UPDATE_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/rolling
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 50
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - run: |
+          rustup target add x86_64-pc-windows-gnu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mingw-w64 nsis
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Package
+        run: |
+          mkdir -p dist
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          cp target/x86_64-pc-windows-gnu/release/localhub.exe "dist/LocalHub-$LOCALHUB_BUILD.exe"
+          makensis -V2 -DVERSION="$version.$LOCALHUB_BUILD" -DEXE="$PWD/dist/LocalHub-$LOCALHUB_BUILD.exe" -DOUT="$PWD/dist/LocalHub-Setup.exe" installer/localhub.nsi
+          jq -n --argjson build "$LOCALHUB_BUILD" --arg version "$version" --arg commit "$GITHUB_SHA" \
+            --arg file "LocalHub-$LOCALHUB_BUILD.exe" --arg sha256 "$(sha256sum "dist/LocalHub-$LOCALHUB_BUILD.exe" | cut -d' ' -f1)" \
+            --arg notes "$(git log -10 --format='- %s')" '$ARGS.named' > dist/latest.json
+          cat dist/latest.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+
+  windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - run: ./installer/smoke-test.ps1 -Setup dist/LocalHub-Setup.exe
+        shell: pwsh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshot
+          path: screenshot.png
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Publish
+        run: |
+          build=$(jq .build dist/latest.json)
+          { echo "Download **LocalHub-Setup.exe** and run it. Installed copies update themselves."; echo; echo "Build $build:"; jq -r .notes dist/latest.json; } > notes.md
+          if gh release view rolling >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/rolling" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release edit rolling --title "LocalHub (build $build)" --notes-file notes.md --latest
+          else
+            gh release create rolling --target "$GITHUB_SHA" --title "LocalHub (build $build)" --notes-file notes.md --latest
+          fi
+          # latest.json goes last: nobody hears about a build before its files are there.
+          gh release upload rolling "dist/LocalHub-$build.exe" dist/LocalHub-Setup.exe --clobber
+          gh release upload rolling dist/latest.json --clobber
+          # Keep the previous build for anyone in the middle of downloading it.
+          gh release view rolling --json assets --jq '.assets[].name' | grep -E '^LocalHub-[0-9]+\.exe$' | sort -t- -k2 -V | head -n -2 | while read -r f; do gh release delete-asset rolling "$f" --yes; done
